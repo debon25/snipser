@@ -38,7 +38,7 @@ def readonly(path):
     path = Path(path).resolve()
     if not path.is_file():
         raise StateError('Database is missing; refusing to create an empty replacement')
-    conn = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=30)
+    conn = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=60)
     try:
         yield conn
     finally:
@@ -56,15 +56,62 @@ def describe_db(path):
                 for t in sorted(tables) if not t.startswith('sqlite_')}
 
 
-def compare_history(baseline, current):
+def _verify_compacted_revisions(before, after):
+    from reliability import payload_fingerprint
+    before_first_ts = {}
+    before_canonical = set()
+    for ad_id, source, obs_ts, payload in before.execute(
+        'SELECT ad_id, source, observed_ts, payload FROM ad_revisions'
+    ):
+        key = (ad_id, source)
+        if key not in before_first_ts or obs_ts < before_first_ts[key]:
+            before_first_ts[key] = obs_ts
+        canon_fp = payload_fingerprint(json.loads(payload), ad_id=ad_id)
+        before_canonical.add((ad_id, source, canon_fp))
+
+    after_first_ts = {}
+    after_canonical = set()
+    for rid, ad_id, source, fp, obs_ts, payload in after.execute(
+        'SELECT id, ad_id, source, fingerprint, observed_ts, payload FROM ad_revisions'
+    ):
+        old = before.execute(
+            'SELECT ad_id, source, fingerprint, observed_ts, payload FROM ad_revisions WHERE id=?',
+            (rid,),
+        ).fetchone()
+        if old is None:
+            raise StateError('Unknown revision id introduced in ad_revisions')
+        if (ad_id, source, obs_ts, payload) != (old[0], old[1], old[3], old[4]):
+            raise StateError('History changed in ad_revisions')
+        canon_fp = payload_fingerprint(json.loads(payload), ad_id=ad_id)
+        if fp not in (old[2], canon_fp):
+            raise StateError('Invalid revision fingerprint in ad_revisions')
+        key = (ad_id, source)
+        if key not in after_first_ts or obs_ts < after_first_ts[key]:
+            after_first_ts[key] = obs_ts
+        after_canonical.add((ad_id, source, canon_fp))
+
+    if after_first_ts != before_first_ts:
+        raise StateError('First revision lost or altered in ad_revisions')
+    if not before_canonical.issubset(after_canonical):
+        raise StateError('Substantive revision lost from ad_revisions')
+
+
+def compare_history(baseline, current, allow_revision_compaction=False):
     """Allow updates/migrations, but retain IDs and immutable history rows."""
     describe_db(baseline)
     describe_db(current)
     with readonly(baseline) as before, readonly(current) as after:
         old_tables = {r[0] for r in before.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table, key in [('lot_history', 'ad_id'), ('ml_ads', 'ad_id'),
-                           ('price_history', 'id'), ('availability_history', 'id'),
-                           ('ad_revisions', 'id'), ('notification_outbox', 'event_key')]:
+        checked_tables = [
+            ('lot_history', 'ad_id'),
+            ('ml_ads', 'ad_id'),
+            ('price_history', 'id'),
+            ('availability_history', 'id'),
+            ('notification_outbox', 'event_key'),
+        ]
+        if not allow_revision_compaction:
+            checked_tables.append(('ad_revisions', 'id'))
+        for table, key in checked_tables:
             if table not in old_tables:
                 continue
             # Stream rather than duplicating a potentially large history in RAM.
@@ -78,13 +125,20 @@ def compare_history(baseline, current):
                 if table in ('price_history', 'availability_history', 'ad_revisions'):
                     if any(row[i] != new[new_cols.index(col)] for i, col in enumerate(cols)):
                         raise StateError(f'History changed in {table}')
+                elif table == 'notification_outbox' and 'state' in cols and row[cols.index('state')] == 'sent':
+                    for immutable_col in ('ad_id', 'price', 'state', 'sent_ts', 'message_id', 'payload'):
+                        if immutable_col in cols and immutable_col in new_cols:
+                            if row[cols.index(immutable_col)] != new[new_cols.index(immutable_col)]:
+                                raise StateError('Sent notification history changed in notification_outbox')
+        if allow_revision_compaction and 'ad_revisions' in old_tables:
+            _verify_compacted_revisions(before, after)
 
 
-def make_snapshot(db, settings, output, baseline=None):
+def make_snapshot(db, settings, output, baseline=None, allow_revision_compaction=False):
     db, settings, output = Path(db), Path(settings), Path(output)
     describe_db(db)
     output.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(output).free < db.stat().st_size * 3 + 20_000_000:
+    if shutil.disk_usage(output).free < db.stat().st_size * 3 + 50_000_000:
         raise StateError('Insufficient free space for a verified snapshot')
     name = 'sniper-state-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid.uuid4().hex[:12] + '.zip'
     final = output / name
@@ -95,7 +149,7 @@ def make_snapshot(db, settings, output, baseline=None):
             source.backup(target)
         counts = describe_db(copy)
         if baseline:
-            compare_history(baseline, copy)
+            compare_history(baseline, copy, allow_revision_compaction=allow_revision_compaction)
         files = {'sniper.db': {'sha256': sha256(copy), 'size': copy.stat().st_size}}
         if settings.exists():
             raw = settings.read_bytes()
@@ -154,6 +208,9 @@ def verify_snapshot(archive, destination):
             raise StateError('Invalid snapshot manifest')
         if set(names) != {'manifest.json', *manifest['files']}:
             raise StateError('Manifest file set mismatch')
+        needed_bytes = sum(int(info.get('size', 0)) for info in manifest['files'].values()) + 50_000_000
+        if shutil.disk_usage(destination).free < needed_bytes:
+            raise StateError('Insufficient free space to extract snapshot')
         for name, info in manifest['files'].items():
             path = destination / name
             with bundle.open(name) as source, open(path, 'wb') as target:
@@ -208,12 +265,16 @@ def _install_snapshot_locked(archive, db, settings, overwrite=False):
 
 
 class GhRelease:
-    def __init__(self, repo):
+    def __init__(self, repo, api_timeout=None, transfer_timeout=None):
         self.repo = repo
+        self.api_timeout = int(api_timeout or os.getenv('GH_API_TIMEOUT', '180'))
+        self.transfer_timeout = int(transfer_timeout or os.getenv('GH_TRANSFER_TIMEOUT', '900'))
 
     def run(self, *args):
+        is_transfer = len(args) >= 2 and args[:2] in (('release', 'upload'), ('release', 'download'))
+        timeout = self.transfer_timeout if is_transfer else self.api_timeout
         try:
-            result = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=180)
+            result = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             raise StateError('GitHub operation timed out: ' + args[0]) from exc
         if result.returncode:
@@ -340,16 +401,135 @@ def restore_release(store, db, settings, baseline):
     raise StateError('Release contains no committed database. Missing state is not a first run')
 
 
+def check_workflow_artifact_guard(workflow_path='.github/workflows/sniper.yml'):
+    """Read-only verification that public Actions runs cannot upload private DB recovery artifacts."""
+    path = Path(workflow_path)
+    if not path.is_file():
+        raise StateError(f'Workflow file missing: {workflow_path}')
+    content = path.read_text(encoding='utf-8')
+    has_upload_artifact = 'actions/upload-artifact' in content
+    has_private_guard = (
+        "steps.restore.outputs.state_repo_private == 'false'" in content
+        and 'github.event.repository.private' in content
+    )
+    has_db_repo_var = 'vars.DB_REPO' in content
+    has_db_repo_token = 'secrets.DB_REPO_TOKEN' in content
+    if has_upload_artifact and not has_private_guard:
+        raise StateError('Workflow recovery artifact step lacks private-state protection guard')
+    return {
+        'workflow_path': str(path),
+        'has_upload_artifact': has_upload_artifact,
+        'recovery_artifact_guarded': (not has_upload_artifact) or has_private_guard,
+        'uses_db_repo_var': has_db_repo_var,
+        'uses_db_repo_token': has_db_repo_token,
+    }
+
+
+def check_private_storage_readiness(
+    store,
+    public_repo='debon25/snipser',
+    workflow_path='.github/workflows/sniper.yml',
+    stage='cutover',
+    verify_restore=False,
+):
+    """Read-only preflight check before switching DB_REPO to a private state repository.
+
+    Performs zero writes, uploads, or deletions locally or on GitHub.
+    """
+    repo = str(getattr(store, 'repo', '') or '').strip()
+    if not re.fullmatch(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$', repo):
+        raise StateError('Target DB_REPO must be set in owner/name format')
+    if public_repo and repo.lower() == public_repo.strip().lower():
+        raise StateError('Target DB_REPO points to the public code repository; specify a separate private repo')
+    if stage not in ('pre-seed', 'cutover'):
+        raise StateError('Invalid stage; expected pre-seed or cutover')
+
+    workflow_check = check_workflow_artifact_guard(workflow_path) if workflow_path else None
+    token_present = bool(os.getenv('DB_REPO_TOKEN') or os.getenv('GH_TOKEN'))
+
+    is_private = store.is_private()
+    if is_private is not True:
+        raise StateError('Target DB_REPO is NOT private; refusing private storage readiness')
+
+    assets = store.assets()
+    names = {a['name'] for a in assets}
+    assert_no_unfinished_runs(names)
+    if len(names) > 950:
+        raise StateError('db-state is near the 1000-asset limit; archive older versions first')
+
+    markers = sorted(
+        (n for n in names if n.startswith('sniper-state-') and n.endswith('.ready.json')),
+        reverse=True,
+    )
+    committed_pairs = [
+        m.removesuffix('.ready.json') + '.zip'
+        for m in markers
+        if (m.removesuffix('.ready.json') + '.zip') in names
+    ]
+    if stage == 'cutover' and not committed_pairs:
+        raise StateError('No committed snapshot (.zip + .ready.json) found in private db-state release')
+
+    verified_archive = None
+    verified_counts = None
+    if verify_restore:
+        if not markers:
+            raise StateError('Cannot verify restore: no committed .ready.json marker in db-state')
+        latest_marker = markers[0]
+        expected_zip = latest_marker.removesuffix('.ready.json') + '.zip'
+        if expected_zip not in names:
+            raise StateError('Latest ready marker has no matching .zip archive in db-state')
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            info = json.loads(store.download(latest_marker, temp_path).read_bytes())
+            if info.get('archive') != expected_zip or info.get('format') != 1:
+                raise StateError('Ready marker metadata mismatch')
+            downloaded = store.download(expected_zip, temp_path)
+            if downloaded.stat().st_size != info['size'] or sha256(downloaded) != info['sha256']:
+                raise StateError('Remote snapshot checksum mismatch during readiness check')
+            manifest = verify_snapshot(downloaded, temp_path / 'verify')
+            verified_archive = expected_zip
+            verified_counts = manifest['counts']
+
+    return {
+        'ready': True,
+        'stage': stage,
+        'repo': repo,
+        'is_private': True,
+        'token_env_detected': token_present,
+        'asset_count': len(names),
+        'committed_snapshots': len(committed_pairs),
+        'latest_committed_snapshot': committed_pairs[0] if committed_pairs else None,
+        'verified_restore_archive': verified_archive,
+        'verified_restore_counts': verified_counts,
+        'workflow': workflow_check,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest='command', required=True)
-    for name in ('snapshot', 'restore-local', 'restore-release', 'save-release', 'check', 'begin-run', 'finish-run', 'prune-local'):
+    for name in (
+        'snapshot',
+        'restore-local',
+        'restore-release',
+        'save-release',
+        'check',
+        'check-private-ready',
+        'begin-run',
+        'finish-run',
+        'prune-local',
+    ):
         cmd = sub.add_parser(name)
         cmd.add_argument('--db', default=os.getenv('DB_FILE', 'sniper.db'))
         cmd.add_argument('--settings', default=os.getenv('SETTINGS_FILE', 'settings.json'))
         cmd.add_argument('--output', default='backups')
         cmd.add_argument('--baseline')
+        cmd.add_argument('--allow-revision-compaction', action='store_true')
         cmd.add_argument('--repo', default=os.getenv('DB_REPO'))
+        cmd.add_argument('--public-repo', default='debon25/snipser')
+        cmd.add_argument('--workflow', default='.github/workflows/sniper.yml')
+        cmd.add_argument('--stage', choices=('pre-seed', 'cutover'), default='cutover')
+        cmd.add_argument('--verify-restore', action='store_true')
         cmd.add_argument('--archive')
         cmd.add_argument('--overwrite', action='store_true')
         cmd.add_argument('--run-id', default=os.getenv('SNIPER_RUN_ID'))
@@ -364,6 +544,15 @@ def main():
         finish_run(GhRelease(args.repo), args.run_id, Path(args.archive).name)
     elif args.command == 'check':
         print(describe_db(args.db))
+    elif args.command == 'check-private-ready':
+        report = check_private_storage_readiness(
+            GhRelease(args.repo),
+            public_repo=args.public_repo,
+            workflow_path=args.workflow,
+            stage=args.stage,
+            verify_restore=args.verify_restore,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     elif args.command == 'restore-local':
         print(install_snapshot(args.archive, args.db, args.settings, args.overwrite))
     elif args.command == 'restore-release':
@@ -374,7 +563,13 @@ def main():
             with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
                 output.write('state_repo_private=' + str(private).lower() + '\n')
     else:
-        archive = make_snapshot(args.db, args.settings, args.output, args.baseline)
+        archive = make_snapshot(
+            args.db,
+            args.settings,
+            args.output,
+            args.baseline,
+            allow_revision_compaction=args.allow_revision_compaction,
+        )
         if args.command == 'save-release':
             publish(GhRelease(args.repo), archive)
             if args.run_id:

@@ -12,6 +12,72 @@ class RetryAd(Exception):
     """A temporary failure; retain the ad in the inbox."""
 
 
+UNAVAILABLE_RECHECK_COOLDOWN = 1800
+
+
+def _canonical_params(items):
+    if not isinstance(items, list):
+        return []
+    normalized = []
+    for item in items:
+        if isinstance(item, dict):
+            normalized.append({'p': item.get('p'), 'v': item.get('v'), 'vl': item.get('vl')})
+        else:
+            normalized.append(item)
+    return sorted(
+        normalized,
+        key=lambda x: (
+            str(x.get('p') or '') if isinstance(x, dict) else '',
+            json.dumps(x, sort_keys=True, ensure_ascii=False),
+        ),
+    )
+
+
+def _canonical_images(images):
+    if not isinstance(images, list):
+        return []
+    result = []
+    for img in images:
+        if isinstance(img, dict):
+            result.append(img.get('path'))
+        else:
+            result.append(img)
+    return result
+
+
+def canonical_payload(data, ad_id=None):
+    """Extract substantive ad fields, excluding per-request tokens and derived FX/UI flags."""
+    if not isinstance(data, dict):
+        return data
+    resolved_ad_id = data.get('ad_id')
+    if resolved_ad_id is None or resolved_ad_id == '':
+        resolved_ad_id = ad_id or ''
+    status_raw = str(data.get('status') or data.get('ad_status') or '').strip().lower()
+    return {
+        'ad_id': str(resolved_ad_id),
+        'subject': data.get('subject'),
+        'body': data.get('body'),
+        'price_byn': str(data['price_byn']) if data.get('price_byn') is not None else None,
+        'price_usd': str(data['price_usd']) if data.get('price_usd') is not None else None,
+        'currency': data.get('currency'),
+        'list_time': data.get('list_time'),
+        'ad_parameters': _canonical_params(data.get('ad_parameters')),
+        'account_parameters': _canonical_params(data.get('account_parameters')),
+        'company_ad': bool(data['company_ad']) if data.get('company_ad') is not None else None,
+        'images': _canonical_images(data.get('images')),
+        'is_active': bool(data['is_active']) if data.get('is_active') is not None else None,
+        'status': status_raw or None,
+        'category': str(data['category']) if data.get('category') is not None else None,
+        'type': data.get('type'),
+    }
+
+
+def payload_fingerprint(data, ad_id=None):
+    """Stable SHA-256 fingerprint over substantive ad fields only."""
+    canonical = json.dumps(canonical_payload(data, ad_id=ad_id), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
 def event_key(ad_id, price):
     # One notification per ad/asking price, including across restarts.
     return f"{ad_id}:{round(price * 100)}"
@@ -103,7 +169,7 @@ def migrate(conn):
                       price_byn=str(round((row['price_byn'] or 0)*100)),list_time=listing,
                       ad_parameters=old_json(row['ad_parameters_json']),images=[],ad_link=row['ad_link'])
             payload = json.dumps(ad,sort_keys=True,ensure_ascii=False)
-            digest = hashlib.sha256(payload.encode()).hexdigest()
+            digest = payload_fingerprint(ad, ad_id=row['ad_id'])
             conn.execute("""INSERT OR IGNORE INTO feed_inbox(ad_id,payload,fingerprint,observed_ts)
                 VALUES (?,?,?,?)""",(row['ad_id'],payload,digest,int(time.time())))
             conn.execute("""INSERT OR IGNORE INTO ad_revisions(ad_id,source,fingerprint,observed_ts,payload)
@@ -129,21 +195,49 @@ def remember_ads(conn, ads, now=None, source='feed'):
         if not ad_id:
             continue
         payload = json.dumps(ad, sort_keys=True, ensure_ascii=False)
-        digest = hashlib.sha256(payload.encode()).hexdigest()
+        digest = payload_fingerprint(ad, ad_id=ad_id)
         conn.execute("""INSERT OR IGNORE INTO ad_revisions
             (ad_id,source,fingerprint,observed_ts,payload) VALUES (?,?,?,?,?)""", (ad_id, source, digest, now, payload))
-        was_unavailable = conn.execute("SELECT 1 FROM lot_history WHERE ad_id=? AND status='unavailable'", (ad_id,)).fetchone()
-        conn.execute("""INSERT INTO feed_inbox(ad_id,payload,fingerprint,observed_ts,priority_ts)
-            VALUES (?,?,?,?,?) ON CONFLICT(ad_id) DO UPDATE SET
-            payload=excluded.payload, observed_ts=excluded.observed_ts,priority_ts=excluded.priority_ts,
-            state=CASE WHEN feed_inbox.fingerprint!=excluded.fingerprint THEN 'pending' ELSE feed_inbox.state END,
-            next_attempt_ts=CASE WHEN feed_inbox.fingerprint!=excluded.fingerprint THEN 0 ELSE feed_inbox.next_attempt_ts END,
-            attempts=CASE WHEN feed_inbox.fingerprint!=excluded.fingerprint THEN 0 ELSE feed_inbox.attempts END,
-            fingerprint=excluded.fingerprint""", (ad_id, payload, digest, now, listing_priority(ad, now)))
-        if was_unavailable:
-            conn.execute("UPDATE feed_inbox SET state='pending',next_attempt_ts=0 WHERE ad_id=?", (ad_id,))
+        existing = conn.execute(
+            "SELECT fingerprint, payload, state, next_attempt_ts, attempts FROM feed_inbox WHERE ad_id=?",
+            (ad_id,),
+        ).fetchone()
+        changed = True
+        if existing is not None:
+            old_fp, old_payload = existing[0], existing[1]
+            if old_fp == digest:
+                changed = False
+            else:
+                try:
+                    changed = payload_fingerprint(json.loads(old_payload), ad_id=ad_id) != digest
+                except (ValueError, TypeError):
+                    changed = True
+        unavail_row = conn.execute(
+            "SELECT unavailable_detected_ts FROM lot_history WHERE ad_id=? AND status='unavailable'",
+            (ad_id,),
+        ).fetchone()
+        requeue_unavail = False
+        if unavail_row is not None:
+            unavail_ts = int(unavail_row[0] or 0)
+            requeue_unavail = changed or (now - unavail_ts) >= UNAVAILABLE_RECHECK_COOLDOWN
+        prio = listing_priority(ad, now)
+        if existing is None:
+            conn.execute("""INSERT INTO feed_inbox(ad_id,payload,fingerprint,observed_ts,priority_ts)
+                VALUES (?,?,?,?,?)""", (ad_id, payload, digest, now, prio))
+        elif changed or requeue_unavail:
+            conn.execute("""UPDATE feed_inbox SET payload=?, fingerprint=?, observed_ts=?, priority_ts=?,
+                state='pending', next_attempt_ts=0, attempts=CASE WHEN ? THEN 0 ELSE attempts END
+                WHERE ad_id=?""", (payload, digest, now, prio, 1 if changed else 0, ad_id))
+        else:
+            conn.execute("""UPDATE feed_inbox SET payload=?, fingerprint=?, observed_ts=?, priority_ts=?
+                WHERE ad_id=?""", (payload, digest, now, prio, ad_id))
         for table in ('lot_history', 'ml_ads'):
-            conn.execute(f"UPDATE {table} SET last_seen_ts=?,last_active_ts=? WHERE ad_id=?", (now, now, ad_id))
+            conn.execute(
+                f"""UPDATE {table} SET last_seen_ts=?,
+                    last_active_ts=CASE WHEN status='unavailable' THEN last_active_ts ELSE ? END
+                    WHERE ad_id=?""",
+                (now, now, ad_id),
+            )
 
 
 def pending_ads(conn, limit=100, now=None):
@@ -168,8 +262,9 @@ def pending_ads(conn, limit=100, now=None):
 
 
 def remember_detail(conn, ad_id, details, now=None):
+    ad_id = str(ad_id or "")
     payload = json.dumps(details, sort_keys=True, ensure_ascii=False)
-    digest = hashlib.sha256(payload.encode()).hexdigest()
+    digest = payload_fingerprint(details, ad_id=ad_id)
     conn.execute("""INSERT OR IGNORE INTO ad_revisions
         (ad_id,source,fingerprint,observed_ts,payload) VALUES (?,'detail',?,?,?)""",
         (ad_id, digest, int(now or time.time()), payload))
@@ -252,6 +347,8 @@ def mark_unavailable(conn, ad_id, observed_ts, evidence):
             (observed_ts, evidence, ad_id))
     conn.execute("UPDATE ml_ads SET sold_ts=NULL WHERE ad_id=?", (ad_id,))
     conn.execute("""UPDATE notification_outbox SET state='cancelled',last_error='ad_unavailable'
+        WHERE ad_id=? AND state='pending'""", (ad_id,))
+    conn.execute("""UPDATE feed_inbox SET state='done',attempts=0,next_attempt_ts=0,last_error=NULL
         WHERE ad_id=? AND state='pending'""", (ad_id,))
 
 
