@@ -31,9 +31,18 @@ def audit(path, now=None):
             AND COALESCE(is_assumed_mem,1)=0 AND COALESCE(has_defects,1)=0
             AND last_seen_ts>=? GROUP BY model,memory ORDER BY sample DESC""", (now-86400,))]
         backlog = dict(conn.execute('SELECT state,COUNT(*) FROM feed_inbox GROUP BY state').fetchall()) if 'feed_inbox' in counts else {}
+        if 'prediction_log' in counts:
+            pred_row = dict(conn.execute("""SELECT COUNT(*) total,
+                SUM(confirmed_sale_price_byn IS NOT NULL) confirmed_sales
+                FROM prediction_log""").fetchone())
+            prediction_log_stats = dict(total=int(pred_row['total'] or 0),
+                                        confirmed_sales=int(pred_row['confirmed_sales'] or 0))
+        else:
+            prediction_log_stats = dict(total=0, confirmed_sales=0)
     return dict(checked_ts=now, rows=counts, statuses=statuses, quality=quality,
                 migration_required='confirmed_sale_price' not in columns,
                 fresh_groups_without_detected_defects=groups, processing_queue=backlog,
+                prediction_log=prediction_log_stats,
                 condition_note='No defect marker is not a physical inspection or confirmation of working condition.',
                 conclusion='Sale-price accuracy cannot be measured from asking prices or disappearances. Confirmed transactions and predictions frozen before sale are required.')
 

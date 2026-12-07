@@ -574,6 +574,9 @@ def estimate_market_price(
     }
 
 
+estimate_asking_market = estimate_market_price
+
+
 def format_telegram_shadow_block(estimate: Dict[str, Any]) -> str:
     """Форматирует блок параллельной (shadow) оценки для Telegram-карточки (HTML)."""
     n = int(estimate.get("sample_size") or 0)

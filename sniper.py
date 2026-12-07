@@ -15,6 +15,9 @@ import requests
 from reliability import (RetryAd, migrate, remember_ads, pending_ads, finish_ad,
                          queue_notification, drain_outbox, recover_outbox,
                          mark_unavailable, mark_active, settings_revision, watchdog, remember_detail)
+import condition_parser as _condition_parser
+from price_estimator import (init_prediction_log, estimate_asking_market,
+                             log_prediction, INSUFFICIENT_DATA_LABEL)
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, 'reconfigure'):
@@ -477,6 +480,7 @@ def init_db():
     cur.execute("UPDATE lot_history SET status = 'ignored' WHERE status = 'active' AND model IS NULL")
     conn.commit()
     migrate(conn)
+    init_prediction_log(conn)
     recover_outbox(conn)
     return conn
 
@@ -651,444 +655,53 @@ signal.signal(signal.SIGTERM, handle_shutdown_signal)
 signal.signal(signal.SIGINT, handle_shutdown_signal)
 
 
-# ================= ТЕКСТОВЫЕ АНАЛИЗАТОРЫ И ФИЛЬТРЫ =================
+# ================= ТЕКСТОВЫЕ АНАЛИЗАТОРЫ И ФИЛЬТРЫ (ДЕЛЕГИРОВАНЫ В condition_parser.py) =================
 def clean_text(text):
-    if not text:
-        return ""
-    t = text.replace("\u00a0", " ").lower().replace("ё", "е")
-    t = re.sub(r"\b(?:ifon|iphon|ipone|ipohne|aifon|айфоша)\b", "iphone", t)
-    t = re.sub(r"\b(?:sumsung|samsyng|самс)\b", "samsung", t)
-    t = re.sub(r"\b(?:ксиоми|ксяоми|сяоми|ксиаоми)\b", "xiaomi", t)
-    return t
+    return _condition_parser.clean_text(text)
 
 
 def strip_harmless_phrases(text):
-    return HARMLESS_PHRASES_REGEX.sub(" ", clean_text(text))
+    return _condition_parser.strip_harmless_phrases(text)
 
 
 def has_direct_marker(text, marker):
-    t = strip_harmless_phrases(text)
-    return bool(re.search(rf"\b{re.escape(marker)}\b", t))
-
-
-IRRELEVANT_NEGATIONS_REGEX = re.compile(
-    r"\b(?:торга|обмена|бартера|коробки|комплекта|зарядки|блока|кабеля|чехла|наушников|доставки|пересыла|спешки|времени)\s+нет\b"
-    r"|\bнет\s+(?:торга|обмена|бартера|коробки|комплекта|зарядки|чехла|наушников|времени|смысла)\b"
-    r"|\bне\s+(?:спешу|торгуюсь|меняю|обмениваю|интерисует|интересует|интересен|отправляю|высылаю|предлагать|беспокоить)\b"
-)
+    return _condition_parser.has_direct_marker(text, marker)
 
 
 def has_marker_without_negation(text, marker):
-    t = strip_harmless_phrases(text)
-    neg_pattern = r"\b(?:без|не|нет|никаких|никакого|никакой|отсутствуют|отсутствует|ничего\s+не|нужно\s+без)\b"
-    # Поддерживаем перечисления вроде «трещин и сколов нет»
-    after_neg_pattern = (
-        r"^(?:\s*(?:и|,|/|или)\s*[а-яa-z0-9\-]+){0,3}\s+"
-        r"(?:не\s+было|нет|не\s+обнаружено|не\s+имеет|отсутствуют|отсутствует|не\s+менял\w*)\b"
-    )
-
-    for m in re.finditer(rf"\b{re.escape(marker)}\b", t):
-        start_idx = m.start()
-        end_idx = m.end()
-
-        prefix = t[max(0, start_idx - 55):start_idx]
-        clause = re.split(r"[.!?\n]", prefix)[-1]
-        clause = re.split(r"(?:,\s*|\s+)(?:но|однако|зато|правда|только|а(?!\s+также))\b", clause)[-1]
-        clause = IRRELEVANT_NEGATIONS_REGEX.sub(" ", clause)
-
-        if re.search(neg_pattern, clause):
-            continue
-
-        suffix = t[end_idx:min(len(t), end_idx + 45)]
-        suffix_clause = re.split(r"[.!?\n]", suffix)[0]
-        if re.search(after_neg_pattern, suffix_clause):
-            continue
-
-        return True
-
-    return False
+    return _condition_parser.has_marker_without_negation(text, marker)
 
 
 def check_ad_parameters_defects(ad_params):
-    if not ad_params:
-        return None, None
-
-    for p in ad_params:
-        p_key = str(p.get("p") or "").lower()
-        p_label = str(p.get("pl") or "").lower()
-        p_val = str(p.get("vl") or p.get("v") or "").lower().strip()
-
-        if not p_val:
-            continue
-
-        is_state_or_defect_param = (
-            p_key in ("condition", "state", "phablet_phones_state", "mobile_phones_state",
-                      "defects", "phablet_phones_defects", "mobile_phones_defects", "damage")
-            or any(w in p_label for w in ("состояние", "дефект", "нюанс", "неисправн", "работоспособн", "поврежд"))
-        )
-
-        if not is_state_or_defect_param:
-            continue
-
-        if any(bad in p_val for bad in ("требует ремонта", "на запчасти", "неисправн", "не работает", "не включается")):
-            return "ban", f"Параметр Куфара «{p.get('pl') or p_key}»: {p_val}"
-
-        if any(ok in p_val for ok in ("без дефект", "нет дефект", "отличное", "идеальное", "хорошее", "новое")):
-            continue
-
-        if any(def_w in p_val for def_w in ("дефект", "нюанс", "поврежд", "разбит", "трещин", "скол", "царапин", "выгоран")) or (
-            ("дефект" in p_label or "поврежд" in p_label) and p_val in ("да", "есть", "имеются", "присутствуют", "1", "true")
-        ):
-            return "defect", f"параметр «{p_val}» (-8%)"
-
-    return None, None
+    return _condition_parser.check_ad_parameters_defects(ad_params)
 
 
 def extract_battery_health(text):
-    t = clean_text(text)
-    m = re.search(
-        r"(?:акб|батаре[яиюей]|емкость|состояние\s*(?:акб|батаре[яиюей]))[^\d]{0,15}\b(\d{2,3})\b"
-        r"(?:\s*%|(?!\s*(?:гб|gb|р\b|руб|byn|mah|мач|вт|w\b|цикл)))",
-        t
-    )
-    if not m:
-        m = re.search(r"\b(6\d|7\d|8\d|9\d|100)\s*%\s*(?:акб|батаре[яиюей]|емкост\w*|родн\w*)", t)
-    if m:
-        val = int(m.group(1))
-        if 50 <= val <= 100:
-            return val
-    return None
+    return _condition_parser.extract_battery_health(text)
 
 
-def check_ban_markers(title, description, phone_type="apple", model_id=None, ad_params=None):
-    t_title = clean_text(title)
-    full = clean_text(f"{title} {description}")
-
-    param_status, param_reason = check_ad_parameters_defects(ad_params)
-    if param_status == "ban":
-        return param_reason
-
-    for pat in ACCESSORY_TITLE_PATTERNS:
-        if re.search(pat, t_title):
-            return f"Аксессуар в заголовке: {pat}"
-
-    for pat in RENTAL_PATTERNS:
-        if re.search(pat, full):
-            return f"Аренда/Прокат: {pat}"
-
-    if re.search(BUY_INTENT_TITLE_START, t_title):
-        return "Объявление о покупке (Куплю/Ищу в начале заголовка)"
-    if not model_id and re.search(r"\b(?:куплю|ищу)\b", t_title):
-        return "Объявление о покупке (Куплю/Ищу)"
-
-    for m in DIRECT_DEAD_MARKERS:
-        if has_direct_marker(full, m):
-            return f"Прямой маркер брака: '{m}'"
-
-    for m in NEGATABLE_DEAD_MARKERS:
-        if has_marker_without_negation(full, m):
-            return f"Маркер брака: '{m}'"
-
-    for m in REPAIR_MARKERS:
-        if has_marker_without_negation(full, m):
-            return f"Маркер ремонта/копии: '{m}'"
-
-    if re.search(r"\b(?:icloud|айклауд|айклауде)\b", full):
-        safe_icloud = re.search(
-            r"\b(?:чист\w*|отвязан\w*|отвяжу|выйду|выключен\w*|свобод\w*|мой|личный)\b.{0,30}\b(?:icloud|айклауд)"
-            r"|\b(?:icloud|айклауд\w*)\b.{0,30}\b(?:чист\w*|отвязан\w*|отвяжу|выйду|выключен\w*|свобод\w*|нет|без)\b",
-            full
-        )
-        if not safe_icloud:
-            return "Подозрение на блокировку iCloud (нет слов 'чистый/отвязан/выйду')"
-
-    if has_marker_without_negation(full, "заблокирован") or has_marker_without_negation(full, "на пароле"):
-        return "Заблокирован / На пароле"
-
-    if phone_type == "apple" and model_id in OLD_APPLE_100_BAT_MODELS:
-        bat_val = extract_battery_health(full)
-        if bat_val == 100:
-            has_honest_bat_replace = any(has_marker_without_negation(full, bm) for bm in BATTERY_REPLACED_MARKERS)
-            if not has_honest_bat_replace:
-                return f"Подозрительные 100% АКБ на {model_id} без указания замены банки"
-
-    return None
+def check_ban_markers(title, description="", phone_type="apple", model_id=None, ad_params=None):
+    return _condition_parser.check_ban_markers(title, description, phone_type=phone_type, model_id=model_id, ad_params=ad_params)
 
 
 def extract_color(title, description=""):
-    discount_colors = [
-        ("красный", r"\b(?:красн\w*|red|product\s*red)\b"),
-        ("розовый", r"\b(?:розов\w*|pink)\b"),
-        ("желтый", r"\b(?:желт\w*|yellow)\b"),
-        ("коралловый", r"\b(?:кораллов\w*|coral)\b"),
-    ]
-    premium_colors = [
-        ("черный", r"\b(?:черн\w*|black|midnight)\b"),
-        ("белый", r"\b(?:бел\w*|white|starlight)\b"),
-        ("графит", r"\b(?:графит\w*|graphite)\b"),
-        ("синий", r"\b(?:син(?:ий|его|ем|яя|юю|им|ие)|blue)\b"),
-        ("фиолетовый", r"\b(?:фиолетов\w*|purple)\b"),
-        ("зеленый", r"\b(?:зелен\w*|green)\b"),
-        ("титан", r"\b(?:титан\w*|titanium)\b"),
-    ]
-
-    t_title = clean_text(title)
-    for cname, pat in premium_colors:
-        if re.search(pat, t_title):
-            return cname, "standard"
-    for cname, pat in discount_colors:
-        if re.search(pat, t_title):
-            return cname, "discount"
-
-    t_desc = clean_text(description)
-    acc_color_re = re.compile(
-        r"\b(?:красн\w*|розов\w*|желт\w*|кораллов\w*|red|pink|yellow|черн\w*|бел\w*|син\w*|зелен\w*|фиолетов\w*)\s+"
-        r"(?:чех\w*|кабел\w*|провод\w*|ремеш\w*|бампер\w*|накладк\w*|коробк\w*)\b"
-        r"|\b(?:чех\w*|кабел\w*|провод\w*|ремеш\w*|бампер\w*|накладк\w*|коробк\w*)\s+"
-        r"(?:красн\w*|розов\w*|желт\w*|кораллов\w*|red|pink|yellow|черн\w*|бел\w*|син\w*|зелен\w*|фиолетов\w*)\b"
-    )
-    t_desc = acc_color_re.sub(" ", t_desc)
-
-    for cname, pat in premium_colors:
-        if re.search(pat, t_desc):
-            return cname, "standard"
-    for cname, pat in discount_colors:
-        if re.search(pat, t_desc):
-            return cname, "discount"
-
-    return "не указан", "standard"
+    return _condition_parser.extract_color(title, description)
 
 
 def detect_box_state(text):
-    """
-    Возвращает троичный признак комплекта для ML:
-    0  = явно без коробки
-    1  = явно есть коробка / полный комплект
-    -1 = не указано
-    """
-    t = clean_text(text)
-    no_box_patterns = [
-        r"\bнет\s+коробк[иа]\b", r"\bбез\s+коробк[иа]\b",
-        r"\bкоробк[аи]\s+не\s+сохранил\w*\b", r"\bкоробк[аи]\s+утерян\w*\b",
-        r"\bтолько\s+телефон\b", r"\bв\s+комплекте\s+только\s+(?:телефон|провод|зарядка)\b"
-    ]
-    for p in no_box_patterns:
-        if re.search(p, t):
-            return 0
-
-    yes_box_patterns = [
-        r"\bполн\w*\s+комплект\w*\b", r"\bродн\w*\s+коробк\w*\b",
-        r"\bкоробк[аеу]\s+(?:имеется|есть|в\s+наличии|в\s+комплекте)\b",
-        r"\bс\s+коробк\w*\b", r"\bв\s+коробк\w*\b"
-    ]
-    for p in yes_box_patterns:
-        if re.search(p, t):
-            return 1
-
-    return -1
+    return _condition_parser.detect_box_state(text)
 
 
 def strip_secondary_device_mentions(text):
-    pattern = (
-        r"\b(?:переш(?:ел|ла|ли)\s+на|перехожу\s+на|обмен\s+на|обменяю\s+на|чехол\s+(?:от|на|для)|стекло\s+(?:от|на|для))\s+"
-        r"(?:[а-яa-z]+\s+){0,2}"
-        r"(?:iphone|айфон|apple|эпл|samsung|самсунг|galaxy|redmi|редми|xiaomi|сяоми|poco|поко|pixel|пиксель)?[\s\-_.]*"
-        r"(?:(?:s|с|a|а|x|х|f|ф|m|м|note|ноут|xr|хр|xs|хс|se)[\s\-_.]*)?"
-        r"\d{0,2}(?:[\s\-_.]*(?:pro|про|max|макс|mini|мини|plus|плюс|\+|ultra|ультра|fe|фе|xl|хл|t|т|e|е|a|а))*"
-        r"(?:\s*(?:на\s*)?(?:64|128|256|512|1024)\s*(?:гб|gb|гиг)?)?"
-    )
-    return re.sub(pattern, " ", text)
+    return _condition_parser.strip_secondary_device_mentions(text)
 
 
 def extract_memory(title, description, ad_params, valid_memories):
-    sorted_mems = sorted(valid_memories, reverse=True)
-
-    if ad_params:
-        for p in ad_params:
-            if p.get("p") in ("phablet_phones_memory", "mobile_phones_memory", "memory"):
-                val_str = str(p.get("vl") or p.get("v") or "")
-                if "1 тб" in val_str.lower() or "1 tb" in val_str.lower() or "1024" in val_str:
-                    if 1024 in valid_memories:
-                        return 1024, False
-                for mem in sorted_mems:
-                    if re.search(rf"\b{mem}\b", val_str):
-                        return mem, False
-
-    t_title = clean_text(title)
-
-    if 1024 in valid_memories and re.search(r"\b(?:1024|1\s*(?:tb|тб|терабайт))\b", t_title):
-        return 1024, False
-
-    slash_title = re.search(r"\b(?:4|6|8|12|16)\s*/\s*(64|128|256|512|1024)\b", t_title)
-    if slash_title and int(slash_title.group(1)) in valid_memories:
-        return int(slash_title.group(1)), False
-
-    for mem in sorted_mems:
-        if re.search(rf"\b{mem}\s*(?:гб|gb|гиг|г\b|g\b)|\bна\s*{mem}\b", t_title):
-            return mem, False
-
-    for mem in sorted_mems:
-        pattern = rf"(?<!дом\s)(?<!кв\s)(?<!квартира\s)\b{mem}\b(?!\s*(?:р\b|руб|byn|дол|уе|\$|%|вт|w\b|дн|мп|mp|mah|мач|гц|hz))"
-        if re.search(pattern, t_title):
-            return mem, False
-
-    t_desc = strip_secondary_device_mentions(clean_text(description))
-
-    if 1024 in valid_memories and re.search(r"\b(?:1024|1\s*(?:tb|тб|терабайт))\b", t_desc):
-        return 1024, False
-
-    slash_desc = re.search(r"\b(?:4|6|8|12|16)\s*/\s*(64|128|256|512|1024)\b", t_desc)
-    if slash_desc and int(slash_desc.group(1)) in valid_memories:
-        return int(slash_desc.group(1)), False
-
-    for mem in sorted_mems:
-        if re.search(rf"\b{mem}\s*(?:гб|gb|гиг|г\b|g\b)|\bна\s*{mem}\b", t_desc):
-            return mem, False
-
-    return valid_memories[0], True
-
-
-def deduplicate_models(found_list):
-    unique_map = {}
-    for item in found_list:
-        if item[0] not in unique_map or item[4] < unique_map[item[0]][4]:
-            unique_map[item[0]] = item
-    return list(unique_map.values())
+    return _condition_parser.extract_memory(title, description, ad_params, valid_memories)
 
 
 def normalize_phone(title, description="", ad_params=None):
-    t_title = clean_text(title)
-    t_full = clean_text(f"{title} {description}")
-
-    param_brand = ""
-    if ad_params:
-        for p in ad_params:
-            if p.get("p") in ("brand", "mobile_phones_brand", "phablet_phones_brand"):
-                param_brand = str(p.get("vl") or p.get("v") or "").lower().strip()
-
-    has_android_param = bool(
-        param_brand and "apple" not in param_brand and any(b in param_brand for b in NON_APPLE_PARAM_BRANDS)
-    )
-    has_android_in_title = any(re.search(w, t_title) for w in ANDROID_BRAND_WORDS)
-    has_android_in_body = any(re.search(w, t_full) for w in ANDROID_BRAND_WORDS)
-
-    has_strong_apple_cue = (
-        bool(re.search(
-            rf"\b(?:iphone|айфон|айф|apple|эпл|ios|айос|xs|хс|xr|хр|16{TIGHT_SEP}[eе]|face\s*id|фейс\s*айди|true\s*tone|тру\s*тон|icloud|айклауд|magsafe|магсейф)\b",
-            t_full
-        ))
-        or ("apple" in param_brand)
-    )
-    has_soft_apple_cue = bool(re.search(rf"\b(?:pro{SEP}max|про{SEP}макс|promax|промакс|pro|про|mini|мини|se)\b", t_full))
-
-    allow_apple_title = (
-        not has_android_in_title
-        and not has_android_param
-        and (has_strong_apple_cue or (has_soft_apple_cue and not has_android_in_body))
-    )
-    allow_apple_body = (
-        not has_android_in_title
-        and not has_android_in_body
-        and not has_android_param
-        and (has_strong_apple_cue or has_soft_apple_cue)
-    )
-
-    temp_title = strip_secondary_device_mentions(t_title)
-    found_in_title = []
-
-    for model_id, m_type, regex, mem_list, query_str in MODELS_WHITELIST:
-        if m_type == "apple" and not allow_apple_title:
-            continue
-
-        m_obj = re.search(regex, temp_title)
-        if m_obj:
-            found_in_title.append((model_id, m_type, mem_list, query_str, m_obj.start()))
-            temp_title = re.sub(regex, " ", temp_title)
-
-    found_in_title = deduplicate_models(found_in_title)
-
-    if len(found_in_title) > 1:
-        return None, f"Мульти-лот в заголовке: {', '.join(x[0] for x in found_in_title)}"
-
-    if len(found_in_title) == 1:
-        model_id, m_type, mem_list, query_str, _ = found_in_title[0]
-    else:
-        found_in_body = []
-        clean_body_source = strip_secondary_device_mentions(t_full)
-        temp_body = clean_body_source
-
-        for m_id, m_t, regex, m_l, q_s in MODELS_WHITELIST:
-            if m_t == "apple" and not allow_apple_body:
-                continue
-            m_obj = re.search(regex, temp_body)
-            if m_obj:
-                orig_match = re.search(regex, clean_body_source)
-                pos = orig_match.start() if orig_match else m_obj.start()
-                found_in_body.append((m_id, m_t, m_l, q_s, pos))
-                temp_body = re.sub(regex, " ", temp_body)
-
-        found_in_body = deduplicate_models(found_in_body)
-
-        if len(found_in_body) >= 1:
-            found_in_body.sort(key=lambda x: x[4])
-            model_id, m_type, mem_list, query_str, _ = found_in_body[0]
-        else:
-            is_acc_or_rent = (
-                any(re.search(p, t_title) for p in ACCESSORY_TITLE_PATTERNS)
-                or any(re.search(p, t_full) for p in RENTAL_PATTERNS)
-            )
-            if HAS_RAPIDFUZZ and t_title.strip() and not is_acc_or_rent:
-                fuzz_title = re.sub(r"\b\d{1,2}\.\d{1,2}(?:\.\d{2,4})?\b", " ", t_title)
-                choices = {m[0]: m for m in MODELS_WHITELIST if not (m[1] == "apple" and not allow_apple_title)}
-                if choices:
-                    best = fuzz_process.extractOne(fuzz_title, list(choices.keys()), scorer=fuzz.token_set_ratio, score_cutoff=92)
-                    if best:
-                        cand_name = best[0].lower()
-
-                        cand_nums = re.findall(r"\d+", cand_name)
-                        title_nums = re.findall(r"\d+", fuzz_title)
-                        if not all(n in title_nums for n in cand_nums):
-                            return None, "Модель не в Белом списке (несовпадение поколения)"
-
-                        suffix_words = [
-                            ("pro", "про"), ("max", "макс"), ("plus", "плюс", "+"),
-                            ("ultra", "ультра"), ("mini", "мини"), ("fe", "фе"), ("xl", "хл")
-                        ]
-                        mismatch = False
-                        for s_group in suffix_words:
-                            in_cand = any(re.search(rf"\b{re.escape(s)}\b", cand_name) for s in s_group if s != "+")
-                            in_title = any(re.search(rf"\b{re.escape(s)}\b", t_title) for s in s_group if s != "+") or ("+" in s_group and "+" in t_title)
-                            if in_cand != in_title:
-                                mismatch = True
-                                break
-
-                        if not mismatch:
-                            for tight_s in (r"\d[eе]\b", r"\d[tт]\b", r"\d[aа]\b"):
-                                if bool(re.search(tight_s, cand_name)) != bool(re.search(tight_s, t_title)):
-                                    mismatch = True
-                                    break
-
-                        if not mismatch:
-                            model_id, m_type, mem_list, query_str = choices[best[0]][:4]
-                        else:
-                            return None, "Модель не в Белом списке (несовпадение модификации)"
-                    else:
-                        return None, "Модель не в Белом списке"
-                else:
-                    return None, "Модель не в Белом списке"
-            else:
-                return None, "Модель не в Белом списке"
-
-    memory, is_assumed_mem = extract_memory(title, description, ad_params, mem_list)
-    return {
-        "model": model_id,
-        "type": m_type,
-        "memory": memory,
-        "valid_memories": mem_list,
-        "is_assumed_mem": is_assumed_mem,
-        "query": query_str,
-        "key": f"{model_id}_{memory}GB"
-    }, None
+    return _condition_parser.normalize_phone(title, description, ad_params)
 
 
 # ================= 3. МАТЕМАТИКА РЫНКА (ВИТРИНА 5%/35% + ЧИСТАЯ БАЗА ПРОДАЖ) =================
@@ -2523,6 +2136,55 @@ def process_ad(ad, settings, last_update_id):
         base_market, full_text, phone_info["type"], bat_health, color_tier, has_box, param_defect_note
     )
 
+    # Параллельная (shadow) оценка v4.0.4 и фиксация прогноза ДО исхода (без влияния на пороги отбора)
+    shadow_est = None
+    try:
+        parsed_cond = _condition_parser.parse_ad_condition(raw_title, description, full_params)
+        shadow_bucket = "defective" if (parsed_cond.get("has_defects") or has_defects) else "clean"
+        acc_params_shadow = (
+            detail_res.get("account_parameters")
+            if isinstance(detail_res, dict) and detail_res.get("account_parameters")
+            else ad.get("account_parameters")
+        ) or []
+        shadow_est = estimate_asking_market(
+            db_conn,
+            phone_info["model"],
+            phone_info["memory"],
+            condition_bucket=shadow_bucket,
+            target_ad_id=ad_id,
+            target_ad={
+                "ad_id": ad_id,
+                "subject": raw_title,
+                "body": description,
+                "price_byn": price_byn,
+                "battery_health": bat_health,
+                "account_parameters_json": json.dumps(acc_params_shadow, ensure_ascii=False),
+            },
+            battery_health=bat_health,
+            is_assumed_mem=phone_info["is_assumed_mem"],
+            as_of_ts=now_ts,
+        )
+        log_prediction(
+            db_conn,
+            ad_id=ad_id,
+            asking_price_byn=price_byn,
+            model=phone_info["model"],
+            memory=phone_info["memory"],
+            is_assumed_mem=phone_info["is_assumed_mem"],
+            condition_grade=parsed_cond.get("condition_grade"),
+            battery_health=bat_health,
+            has_box=parsed_cond.get("has_box"),
+            defect_tags=parsed_cond.get("defect_tags"),
+            new_estimate=shadow_est,
+            legacy_showcase_byn=m_data.get("showcase_price"),
+            legacy_adjusted_byn=adj_market,
+            legacy_sample_size=m_data.get("sample_size"),
+            algo_version="v4.0.4-shadow",
+            predicted_ts=now_ts,
+        )
+    except Exception:
+        shadow_est = None
+
     profit_byn = adj_market - price_byn
     profit_pct = (profit_byn / adj_market) * 100.0 if adj_market > 0 else 0.0
 
@@ -2620,11 +2282,27 @@ def process_ad(ad, settings, last_update_id):
     if tags:
         msg_head += f"🏷 Теги: {' | '.join(tags)}\n"
 
+    shadow_line = ""
+    if shadow_est is not None:
+        s_n = int(shadow_est.get("sample_size") or 0)
+        if shadow_est.get("status") != "insufficient_data" and shadow_est.get("median_byn") is not None:
+            s_warn = " ⚠️" if shadow_est.get("status") == "low_sample" else ""
+            shadow_line = (
+                f"🧪 Аналоги Минск (n={s_n}{s_warn}): <b>~{shadow_est['median_byn']:.0f} BYN</b> | "
+                f"разброс цен объявлений P25–P75 (не прогноз сделки): <b>{shadow_est['p25_byn']:.0f}–{shadow_est['p75_byn']:.0f} BYN</b>\n"
+            )
+        else:
+            shadow_line = (
+                f"🧪 Аналоги Минск (n={s_n}): <i>{INSUFFICIENT_DATA_LABEL}</i> "
+                f"(разброс цен объявлений P25–P75, не прогноз сделки)\n"
+            )
+
     msg_head += (
         f"\n💰 Цена продавца: <b>{price_byn:.0f} BYN</b>\n"
         f"{showcase_line}\n"
         f"{ml_line}\n"
         f"💎 Оценка по ценам объявлений: <b>~{adj_market} BYN</b>{corr_str}{anc_str}\n"
+        f"{shadow_line}"
         f"🛠 Коррекция: <i>{cond_note}</i>\n"
         f"💵 Разница с оценкой (до расходов): <b>{profit_byn:+.0f} BYN ({profit_pct:+.0f}%)</b>\n"
         f"⏱ Медианный возраст выборки активных объявлений: <b>~{m_data['median_days']} дн.</b>\n"
