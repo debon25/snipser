@@ -112,16 +112,16 @@
 ### Фаза 0. Автономная проверка в отдельной папке (до касания рабочей смены)
 
 1. Прогнать полный набор модульных и регрессионных тестов (`unittest discover -s tests -v`), включая проверку отсутствия утечек `test_evaluation_v404.py`.
-2. Выполнить пробную дедупликацию и `VACUUM` (`compact_state.py`) **на изолированной копии** последнего архива `sniper-state-*.zip` в отдельной временной директории:
+2. Выполнить пробную дедупликацию и `VACUUM` (`compact_state.py --dry-run`, затем локальный прогон с `make_snapshot` до/после) **на изолированной копии** последнего архива `sniper-state-*.zip` в отдельной временной директории:
    - убедиться, что `PRAGMA integrity_check` возвращает `ok`;
-   - проверить через неизменяемую сверку истории, что ни одна строка из `lot_history`, `ml_ads`, `price_history`, `availability_history`, `notification_outbox` не потеряна и не искажена;
+   - проверить через `state_store.py` (`compare_history`), что ни одна строка из `lot_history`, `ml_ads`, `price_history`, `availability_history`, `notification_outbox` не потеряна и не искажена;
    - проверить полный цикл `make_snapshot` -> `restore-local` в чистую папку.
-3. Прогнать `evaluate_pricing.py backtest` на read-only копии БД и убедиться, что все `Gate Criteria` из [EVALUATION_CRITERIA_AND_BACKTEST.md](EVALUATION_CRITERIA_AND_BACKTEST.md) выполнены.
+3. Прогнать `evaluate_pricing.py backtest` на read-only копии БД и сверить результаты с критериями из [EVALUATION_CRITERIA_AND_BACKTEST.md](EVALUATION_CRITERIA_AND_BACKTEST.md).
 
 ### Фаза 1. Перенос хранения БД в приватный репозиторий (при готовности `DB_REPO`)
 
-1. Создать отдельный закрытый репозиторий состояния, подготовить минимальный токен `DB_REPO_TOKEN` и перенести проверенный снимок по инструкции миграции приватного хранилища, не удаляя старые снимки до подтверждения успешного чтения.
-2. Проверить, что `is_private()` возвращает `true`, а публичный аварийный artifact не выгружает закрытую БД.
+1. Создать отдельный закрытый репозиторий состояния, подготовить минимальный токен `DB_REPO_TOKEN` и перенести проверенный снимок по пошаговой инструкции [PRIVATE_STORAGE_MIGRATION.md](PRIVATE_STORAGE_MIGRATION.md), не удаляя старые снимки до подтверждения успешного чтения.
+2. Выполнить read-only самопроверку готовности в `state_store.py`, убедиться что `is_private()` возвращает `true`, а публичный аварийный artifact не выгружает закрытую БД.
 
 ### Фаза 2. Мягкое включение `v4.0.4` в параллельном режиме (`Shadow Mode`)
 
