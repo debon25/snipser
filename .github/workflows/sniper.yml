@@ -60,6 +60,13 @@ jobs:
           PROXY_URL: ${{ secrets.PROXY_URL }}
           MAX_RUN_HOURS: ${{ inputs.run_minutes == '5' && '0.0833333333' || inputs.run_minutes == '10' && '0.1666666667' || '5.3' }}
         run: timeout --signal=TERM --kill-after=40s 325m python -u runner.py --skip-final-local-snapshot
+      - name: Review possible defect phrases with Gemini
+        if: steps.bot.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python gemini_review.py
       - name: Save immutable snapshot and verify remote recovery
         id: save
         if: always() && steps.lease.outcome == 'success'

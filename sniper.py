@@ -17,6 +17,7 @@ from reliability import (RetryAd, migrate, remember_ads, pending_ads, finish_ad,
                          mark_unavailable, mark_active, settings_revision, watchdog, remember_detail)
 import condition_parser as _condition_parser
 from ml_price_research import RecentAskingPriceModel
+from gemini_review import REPORT_KEY as GEMINI_REPORT_KEY, format_report as format_gemini_report
 from price_estimator import (init_prediction_log, estimate_asking_market,
                              log_prediction, INSUFFICIENT_DATA_LABEL)
 
@@ -1339,6 +1340,10 @@ def handle_telegram_updates(last_update_id, settings, force=False):
             elif text in ("/db", "📦 База / Стата"):
                 USER_WAIT_STATE["mode"] = None
                 send_db_report(settings)
+
+            elif text == "/gemini":
+                USER_WAIT_STATE["mode"] = None
+                send_telegram(format_gemini_report(get_meta(GEMINI_REPORT_KEY)))
 
             elif text == "🏘 Районы Минска":
                 USER_WAIT_STATE["mode"] = None
