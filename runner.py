@@ -12,6 +12,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--initialize', action='store_true', help='Explicitly create a NEW empty database; never use to recover lost state')
     parser.add_argument('--init-only', action='store_true')
+    parser.add_argument('--skip-final-local-snapshot', action='store_true',
+                        help='Use only when the caller will verify and save the database after this process')
     args = parser.parse_args()
     db = Path(os.getenv('DB_FILE', 'sniper.db')).resolve()
     settings = Path(os.getenv('SETTINGS_FILE', str(db.parent / 'settings.json'))).resolve()
@@ -53,9 +55,10 @@ def main():
         sniper.main()
     finally:
         sniper.close_db()
-        # A final local snapshot is useful even if a network failure stops a shift.
-        from state_store import make_snapshot
-        make_snapshot(db, settings, db.parent / 'backups')
+        # GitHub Actions saves and verifies the final state in a separate step.
+        if not args.skip_final_local_snapshot:
+            from state_store import make_snapshot
+            make_snapshot(db, settings, db.parent / 'backups')
 
 
 if __name__ == '__main__':

@@ -14,6 +14,7 @@ import zipfile
 from contextlib import closing
 
 import reliability as r
+import runner
 import state_store as st
 from locking import instance_lock
 
@@ -46,6 +47,21 @@ class FakeRelease:
 
 def response(code=200, data=None):
     return Mock(status_code=code, json=Mock(return_value=data), text='mock')
+
+
+class RunnerSnapshotTests(unittest.TestCase):
+    def test_only_external_snapshot_mode_skips_final_local_archive(self):
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "sniper.db"
+            for args in ([], ["--skip-final-local-snapshot"]):
+                with self.subTest(args=args), \
+                     patch.dict(os.environ, DB_FILE=str(db), TG_TOKEN="stub", TG_CHAT_ID="stub"), \
+                     patch.object(sys, "argv", ["runner.py", "--initialize", *args]), \
+                     patch.dict(sys.modules, {"sniper": Mock()}), \
+                     patch.object(runner, "instance_lock"), patch.object(runner.atexit, "register"), \
+                     patch.object(st, "make_snapshot") as snapshot:
+                    runner.main()
+                    self.assertEqual(snapshot.call_count, 0 if args else 1)
 
 
 class ScenarioTests(unittest.TestCase):

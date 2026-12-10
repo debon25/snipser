@@ -59,7 +59,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
           MAX_RUN_HOURS: ${{ inputs.run_minutes == '5' && '0.0833333333' || inputs.run_minutes == '10' && '0.1666666667' || '5.3' }}
-        run: timeout --signal=TERM --kill-after=40s 325m python -u runner.py
+        run: timeout --signal=TERM --kill-after=40s 325m python -u runner.py --skip-final-local-snapshot
       - name: Save immutable snapshot and verify remote recovery
         id: save
         if: always() && steps.lease.outcome == 'success'
