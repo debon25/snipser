@@ -28,6 +28,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from condition_parser import _has_regex_without_negation_stripped, strip_harmless_phrases
 from price_estimator import (
     DEFAULT_MAX_PRICE_BYN,
     MINSK_REGION,
@@ -56,6 +57,15 @@ _RE_REPAIR_MENTION = re.compile(r"\b(?:вскрывал\w*|ремонтиров�
 _RE_URGENT = re.compile(r"(?<!не\s)\b(?:срочно|только\s+сегодня|до\s+вечера|до\s+завтра|быстрым\s+торг|нужны\s+деньги|уезжаю)\b")
 _RE_IDEAL = re.compile(r"\b(?:идеал\w*|как\s+новый|10\s*/\s*10|без\s+(?:царапин|сколов|нюансов|дефектов)|не\s+вскрывался|в\s+ремонте\s+не\s+был)\b")
 _RE_DISCOUNT_COLOR = re.compile(r"\b(?:красн\w*|розов\w*|желт\w*|кораллов\w*|red|pink|yellow|coral)\b")
+_DEFECT_TEXT_PATTERNS = {
+    "txt_bat_replaced": _RE_BAT_REPLACED,
+    "txt_heavy_cosmetic": _RE_HEAVY_COSMETIC,
+    "txt_light_cosmetic": _RE_LIGHT_COSMETIC,
+    "txt_screen_issue": _RE_SCREEN_ISSUE,
+    "txt_camera_issue": _RE_CAMERA_ISSUE,
+    "txt_speaker_issue": _RE_SPEAKER_ISSUE,
+    "txt_repair_mention": _RE_REPAIR_MENTION,
+}
 
 
 def check_environment_packages() -> Dict[str, Optional[str]]:
@@ -240,20 +250,10 @@ def extract_features(row: Dict[str, Any]) -> Dict[str, float]:
 
     # Гранулярные текстовые сигналы (наблюдаемые в момент публикации)
     txt = f"{row.get('subject') or ''} {row.get('body') or ''}".lower().replace("ё", "е")
-    if _RE_BAT_REPLACED.search(txt):
-        feats["txt_bat_replaced"] = 1.0
-    if _RE_HEAVY_COSMETIC.search(txt):
-        feats["txt_heavy_cosmetic"] = 1.0
-    if _RE_LIGHT_COSMETIC.search(txt):
-        feats["txt_light_cosmetic"] = 1.0
-    if _RE_SCREEN_ISSUE.search(txt):
-        feats["txt_screen_issue"] = 1.0
-    if _RE_CAMERA_ISSUE.search(txt):
-        feats["txt_camera_issue"] = 1.0
-    if _RE_SPEAKER_ISSUE.search(txt):
-        feats["txt_speaker_issue"] = 1.0
-    if _RE_REPAIR_MENTION.search(txt):
-        feats["txt_repair_mention"] = 1.0
+    defect_text = strip_harmless_phrases(txt)
+    for name, pattern in _DEFECT_TEXT_PATTERNS.items():
+        if _has_regex_without_negation_stripped(defect_text, pattern):
+            feats[name] = 1.0
     if _RE_URGENT.search(txt):
         feats["txt_urgent"] = 1.0
     if _RE_IDEAL.search(txt):
@@ -428,11 +428,7 @@ def assign_phone_clusters(rows: Sequence[Dict[str, Any]]) -> Dict[str, str]:
     return ad_to_cluster
 
 
-def prepare_temporal_cluster_split(
-    rows: Sequence[Dict[str, Any]],
-    train_ratio: float = 0.70,
-) -> Dict[str, Any]:
-    """Строгое разбиение по времени (`t_test > T_split`) + исключение утечки кластеров."""
+def _priced_examples(rows: Sequence[Dict[str, Any]], price_key: str) -> List[Dict[str, Any]]:
     valid = []
     for r in rows:
         bucket = condition_bucket_from_row(r)
@@ -441,16 +437,24 @@ def prepare_temporal_cluster_split(
         if is_commercial_listing(r):
             continue
         floor_p = get_model_sample_floor(str(r.get("model") or ""))
-        target_p = float(r.get("first_price_byn") or r.get("price_byn") or 0.0)
+        target_p = float(r.get(price_key) or r.get("price_byn") or 0.0)
         if target_p < floor_p or target_p > DEFAULT_MAX_PRICE_BYN:
             continue
         rec = dict(r)
         rec["_condition_bucket"] = bucket
         rec["_target_price"] = target_p
         rec["_latest_price_byn"] = float(r.get("price_byn") or target_p)
-        # Для кластеризации используем цену на момент t0
         rec["price_byn"] = target_p
         valid.append(rec)
+    return valid
+
+
+def prepare_temporal_cluster_split(
+    rows: Sequence[Dict[str, Any]],
+    train_ratio: float = 0.70,
+) -> Dict[str, Any]:
+    """Строгое разбиение по времени (`t_test > T_split`) + исключение утечки кластеров."""
+    valid = _priced_examples(rows, "first_price_byn")
 
     valid.sort(key=lambda r: (int(r.get("first_seen_ts") or 0), str(r["ad_id"])))
     if len(valid) < 20:
@@ -491,6 +495,50 @@ def prepare_temporal_cluster_split(
         "leaked_clusters_removed": leaked_removed,
         "test_dups_removed": len(raw_test) - leaked_removed - len(test_dedup),
     }
+
+
+class RecentAskingPriceModel:
+    """Обучается на известных ценах объявлений из последних 45 дней."""
+
+    def __init__(self, examples: List[Dict[str, Any]]):
+        self._model = HierarchicalQuantileModel().fit(examples)
+        self._counts = Counter(row["model"] for row in examples)
+        self._training_ids = {row["ad_id"] for row in examples}
+        self.sample_size = len(examples)
+
+    @classmethod
+    def fit_from_db(cls, conn: sqlite3.Connection, now: int) -> Optional[RecentAskingPriceModel]:
+        rows = conn.execute(
+            """SELECT ad_id, subject, body, price_byn, company_ad, images_count,
+                      district, ad_parameters_json, account_parameters_json, model, memory,
+                      battery_health, color, has_box, has_defects, status, ban_reason, first_seen_ts
+               FROM ml_ads
+               WHERE region = ? AND model IS NOT NULL AND memory IS NOT NULL
+                 AND is_assumed_mem = 0 AND status IN ('active', 'unavailable')
+                 AND ban_reason IS NULL AND first_seen_ts >= ? AND last_seen_ts < ?
+               ORDER BY last_seen_ts DESC, ad_id LIMIT 6000""",
+            (MINSK_REGION, now - 45 * 86400, now),
+        ).fetchall()
+        valid = _priced_examples([dict(row) for row in rows], "price_byn")
+        # В запросе более свежая запись идёт первой. Берём одну на устройство.
+        clusters = assign_phone_clusters(valid)
+        unique = {}
+        for row in valid:
+            unique.setdefault(clusters[row["ad_id"]], row)
+        if len(unique) < 100:
+            return None
+        model = cls(list(unique.values()))
+        model._training_ids = set(clusters)
+        return model
+
+    def predict(self, row: Dict[str, Any]) -> Optional[Dict[str, float]]:
+        if (
+            row.get("region") != MINSK_REGION or not row.get("memory") or row.get("is_assumed_mem")
+            or self._counts[row.get("model")] < 10 or row.get("ad_id") in self._training_ids
+            or condition_bucket_from_row(row) is None or is_commercial_listing(row)
+        ):
+            return None
+        return self._model.predict_quantiles(row)
 
 
 # ================= БАЗОВЫЕ МОДЕЛИ ДЛЯ ЧЕСТНОГО СРАВНЕНИЯ =================

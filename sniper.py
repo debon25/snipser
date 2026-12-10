@@ -16,6 +16,7 @@ from reliability import (RetryAd, migrate, remember_ads, pending_ads, finish_ad,
                          queue_notification, drain_outbox, recover_outbox,
                          mark_unavailable, mark_active, settings_revision, watchdog, remember_detail)
 import condition_parser as _condition_parser
+from ml_price_research import RecentAskingPriceModel
 from price_estimator import (init_prediction_log, estimate_asking_market,
                              log_prediction, INSUFFICIENT_DATA_LABEL)
 
@@ -44,6 +45,7 @@ FEED_PAGE_SIZE = 50                 # 50 лотов за 1 запрос (защ�
 TG_POLL_INTERVAL = 1.0              # Опрос кнопок Telegram не чаще раза в 1 секунду
 GRAVEYARD_CHECK_INTERVAL = 300.0    # Проверка удаленных/проданных лотов раз в 5 минут
 MARKET_CACHE_TTL = 4 * 3600         # Кэш витринного рынка живет 4 часа
+ML_REFRESH_SECONDS = 12 * 3600
 SOLD_LOOKBACK_DAYS = 30             # Совместимость полей прежнего формата; эвристика отключена
 MIN_VALID_SAMPLE = 3                # Минимальная выборка (при <8 ставится предупреждающий тег)
 
@@ -486,6 +488,21 @@ def init_db():
 
 
 db_conn = init_db()
+asking_price_model = None
+
+
+def refresh_asking_price_model(now_ts):
+    global asking_price_model
+    try:
+        model = RecentAskingPriceModel.fit_from_db(db_conn, now_ts)
+    except Exception as exc:
+        print(f"⚠️ ML-оценка: обучение не завершилось ({type(exc).__name__}).")
+        return
+    asking_price_model = model
+    if model is None:
+        print("🧠 ML-оценка: недостаточно данных для обучения.")
+    else:
+        print(f"🧠 ML-оценка готова: {model.sample_size} уникальных объявлений.")
 
 
 def get_meta(key, default=None):
@@ -2138,6 +2155,8 @@ def process_ad(ad, settings, last_update_id):
 
     # Параллельная (shadow) оценка v4.0.4 и фиксация прогноза ДО исхода (без влияния на пороги отбора)
     shadow_est = None
+    model_estimate = None
+    parsed_cond = {}
     try:
         parsed_cond = _condition_parser.parse_ad_condition(raw_title, description, full_params)
         shadow_bucket = "defective" if (parsed_cond.get("has_defects") or has_defects) else "clean"
@@ -2164,6 +2183,17 @@ def process_ad(ad, settings, last_update_id):
             is_assumed_mem=phone_info["is_assumed_mem"],
             as_of_ts=now_ts,
         )
+    except Exception as exc:
+        print(f"⚠️ Оценка по аналогам недоступна ({type(exc).__name__}).")
+
+    if asking_price_model is not None:
+        try:
+            row = dict(cur.execute("SELECT * FROM ml_ads WHERE ad_id = ?", (ad_id,)).fetchone())
+            model_estimate = asking_price_model.predict(row)
+        except Exception as exc:
+            print(f"⚠️ ML-оценка недоступна ({type(exc).__name__}).")
+
+    try:
         log_prediction(
             db_conn,
             ad_id=ad_id,
@@ -2175,15 +2205,16 @@ def process_ad(ad, settings, last_update_id):
             battery_health=bat_health,
             has_box=parsed_cond.get("has_box"),
             defect_tags=parsed_cond.get("defect_tags"),
-            new_estimate=shadow_est,
+            new_estimate=shadow_est or {"status": "unavailable"},
             legacy_showcase_byn=m_data.get("showcase_price"),
             legacy_adjusted_byn=adj_market,
             legacy_sample_size=m_data.get("sample_size"),
-            algo_version="v4.0.4-shadow",
+            ml_experimental_byn=model_estimate["median_byn"] if model_estimate else None,
+            algo_version="v4.0.4-ml-compare",
             predicted_ts=now_ts,
         )
-    except Exception:
-        shadow_est = None
+    except Exception as exc:
+        print(f"⚠️ Прогноз не записан ({type(exc).__name__}).")
 
     profit_byn = adj_market - price_byn
     profit_pct = (profit_byn / adj_market) * 100.0 if adj_market > 0 else 0.0
@@ -2297,12 +2328,20 @@ def process_ad(ad, settings, last_update_id):
                 f"(разброс цен объявлений P25–P75, не прогноз сделки)\n"
             )
 
+    model_line = ""
+    if model_estimate is not None:
+        model_line = (
+            f"🧠 ML по объявлениям: <b>~{model_estimate['median_byn']:.0f} BYN</b> "
+            f"({model_estimate['p25_byn']:.0f}–{model_estimate['p75_byn']:.0f} BYN)\n"
+        )
+
     msg_head += (
         f"\n💰 Цена продавца: <b>{price_byn:.0f} BYN</b>\n"
         f"{showcase_line}\n"
         f"{ml_line}\n"
         f"💎 Оценка по ценам объявлений: <b>~{adj_market} BYN</b>{corr_str}{anc_str}\n"
         f"{shadow_line}"
+        f"{model_line}"
         f"🛠 Коррекция: <i>{cond_note}</i>\n"
         f"💵 Разница с оценкой (до расходов): <b>{profit_byn:+.0f} BYN ({profit_pct:+.0f}%)</b>\n"
         f"⏱ Медианный возраст выборки активных объявлений: <b>~{m_data['median_days']} дн.</b>\n"
@@ -2344,6 +2383,7 @@ def main():
     )
 
     next_kufar_scan_ts = 0.0
+    next_ml_refresh_ts = 0.0
     next_graveyard_check_ts = time.time() + 60.0
 
     while RUNNING and (MAX_RUN_HOURS <= 0 or (time.time() - start_time) < max_seconds):
@@ -2353,6 +2393,10 @@ def main():
         drain_outbox(db_conn, send_notification)
         set_meta('heartbeat_ts', int(time.time()))
         now_f = time.time()
+        if now_f >= next_ml_refresh_ts:
+            refresh_asking_price_model(int(now_f))
+            next_ml_refresh_ts = time.time() + ML_REFRESH_SECONDS
+            watchdog()
 
         if now_f >= next_graveyard_check_ts:
             last_update_id = check_graveyard_and_digest(settings, last_update_id)

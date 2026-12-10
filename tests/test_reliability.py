@@ -123,6 +123,37 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM notification_outbox').fetchone()[0], 1)
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM price_history').fetchone()[0], 1)
 
+    def test_ml_estimate_is_learned_logged_and_kept_out_of_alert_selection(self):
+        from ml_price_research import RecentAskingPriceModel, extract_features
+
+        now = int(time.time())
+        with self.conn:
+            self.conn.executemany(
+                """INSERT INTO ml_ads (
+                    ad_id, model, memory, is_assumed_mem, region, status, has_defects, price_byn,
+                    first_seen_ts, last_seen_ts
+                ) VALUES (?, 'iPhone 12', 128, 0, 'Минск', 'active', 0, ?, ?, ?)""",
+                [(f"sample-{i}", 240 + i % 20, now - 3600, now - 1200) for i in range(100)]
+                + [("future", 1200, now + 60, now + 60)],
+            )
+        model = RecentAskingPriceModel.fit_from_db(self.conn, now)
+        self.assertEqual(model.sample_size, 100)
+        self.assertNotIn("txt_heavy_cosmetic", extract_features({"body": "Без сколов."}))
+        self.assertIn("txt_heavy_cosmetic", extract_features({"body": "Есть скол."}))
+
+        with patch.object(self.bot, 'asking_price_model', model), \
+             patch.object(self.bot, 'get_market_data', return_value=self.market()):
+            self.process(self.ad())
+
+        prediction = self.conn.execute(
+            "SELECT legacy_adjusted_byn, ml_experimental_byn FROM prediction_log WHERE ad_id='123'"
+        ).fetchone()
+        self.assertEqual(prediction["legacy_adjusted_byn"], 450)
+        self.assertTrue(240 <= prediction["ml_experimental_byn"] <= 260)
+        queued = json.loads(self.conn.execute("SELECT payload FROM notification_outbox").fetchone()[0])
+        self.assertIn("Оценка по ценам объявлений: <b>~450 BYN</b>", queued["text"])
+        self.assertIn("ML по объявлениям", queued["text"])
+
     def test_stale_feed_does_not_change_price_when_details_fail(self):
         self.seed()
         with self.conn:
